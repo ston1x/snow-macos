@@ -6,6 +6,8 @@ A small homage to *Snow 1.0* by Marcin Smereka, written from scratch in Swift
 with no dependencies. It contains none of the original's code, but the way snow
 settles follows how the original behaves.
 
+![image](https://github.com/ston1x/snow-macos/blob/main/snow-screenshot.png?raw=true)
+
 ## Features
 
 - Powdery snow falls over everything on every display, and clicks pass straight through it

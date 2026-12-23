@@ -15,7 +15,29 @@ settles follows how the original behaves.
 - Four amounts, from Light to Blizzard, three depths, and optional wind
 - Lives in the menu bar, with no Dock icon
 
+- Optionally snows over full-screen apps too (off by default)
+
 Snow stays off the menu bar, and doesn't settle on pure white.
+
+## Depth
+
+Under **Pile Up** in the menu, choose how far snow may build up from the edge it landed on:
+
+| Option | Limit | What it looks like |
+|---|---|---|
+| Dusting | 12 points | A thin crust along edges; windows and icons keep their shape |
+| Deep (default) | 100 points | Thick piles on windows, icons and headings, which can hide them |
+| Bury Everything | None | Piles keep growing and merging, and can eventually cover the screen, as in *Snow 1.0* |
+
+The pile along the bottom of the screen follows the same setting, but drifts unevenly
+between 40% and 100% of the limit.
+
+At any depth, snow can cover text that stays unchanged for a long time. It falls off as
+soon as the text scrolls or changes.
+
+Depth only changes where piles stop, not how fast they grow; for faster growth, choose a
+heavier amount. Choosing a smaller depth keeps the snow that is already there, so use
+**Clear Snow** to start over. Clicks always pass through, however deep it gets.
 
 ## Screen Recording permission
 

@@ -12,17 +12,21 @@ enum Settings {
         [("Light", 250), ("Medium", 500), ("Heavy", 1000), ("Blizzard", 2000)]
     /// How far snow may grow from the edge it settled on, in points.
     static let depths: [(name: String, points: Int)] =
-        [("Dusting", 25), ("Deep", 100), ("Bury Everything", 100_000)]
+        [("Dusting", 12), ("Deep", 100), ("Bury Everything", 100_000)]
 
     static func register() {
-        UserDefaults.standard.register(defaults: ["flakeCount": 500, "depth": 100, "wind": true, "pile": true, "ground": true])
+        UserDefaults.standard.register(defaults: ["flakeCount": 500, "depth": 100, "wind": true, "pile": true, "ground": true,
+                                                  "fullScreen": false])
     }
     static var flakes: Int {
         get { UserDefaults.standard.integer(forKey: "flakeCount") }
         set { UserDefaults.standard.set(newValue, forKey: "flakeCount") }
     }
     static var depth: Int {
-        get { UserDefaults.standard.integer(forKey: "depth") }
+        get {
+            let saved = UserDefaults.standard.integer(forKey: "depth")
+            return depths.map(\.points).min { abs($0 - saved) < abs($1 - saved) }!
+        }
         set { UserDefaults.standard.set(newValue, forKey: "depth") }
     }
     static var wind: Bool {
@@ -36,6 +40,10 @@ enum Settings {
     static var ground: Bool {
         get { UserDefaults.standard.bool(forKey: "ground") }
         set { UserDefaults.standard.set(newValue, forKey: "ground") }
+    }
+    static var fullScreen: Bool {
+        get { UserDefaults.standard.bool(forKey: "fullScreen") }
+        set { UserDefaults.standard.set(newValue, forKey: "fullScreen") }
     }
 }
 
@@ -200,7 +208,10 @@ final class Snowfield {
     private func hasRoom(_ x: Int, _ y: Int, _ s: SIMD2<Int32>, _ depth: Int) -> Bool {
         if s.x < 0 { return height - y <= groundLimit(x, depth) }
         let dx = x - Int(s.x) % width, dy = y - Int(s.x) / width
-        return dx * dx + dy * dy <= depth * depth
+        // Snow piles up; only a fringe hangs below the edge it rests on.
+        let limit = dy > 0 ? depth / 6 + 2 : depth
+        // Ever fewer flakes stick towards the limit, which keeps the outline ragged.
+        return dy <= limit && Double(dx * dx + dy * dy) < Double(depth * depth) * .random(in: 0..<1)
     }
 
     private func columnTop(_ x: Int) -> Int {
@@ -334,8 +345,9 @@ final class Snowfield {
                 put(f.x, f.y - 1, s)
                 put(f.x - 1, f.y, s)
                 put(f.x + 1, f.y, s)
-                stuck += 1
             }
+            // Full piles count too, or ever fainter edges would start catching snow.
+            stuck += 1
             respawn(&f)
             return true
         }
@@ -610,8 +622,7 @@ final class Overlay: NSObject {
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
         panel.level = .statusBar
-        // Without .fullScreenAuxiliary, full-screen apps stay snow-free.
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        updateSpaces()
         let view = NSView(frame: CGRect(origin: .zero, size: screen.frame.size))
         let host = CALayer()
         view.layer = host
@@ -633,7 +644,14 @@ final class Overlay: NSObject {
         link?.add(to: .main, forMode: .common)
     }
 
-    /// False behind a full-screen app, whose contents shouldn't disturb the snow.
+    /// Without .fullScreenAuxiliary, full-screen apps stay snow-free.
+    func updateSpaces() {
+        var behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        if Settings.fullScreen { behavior.insert(.fullScreenAuxiliary) }
+        panel.collectionBehavior = behavior
+    }
+
+    /// False behind a snow-free full-screen app, whose contents shouldn't disturb the snow.
     private var visible: Bool { panel.occlusionState.contains(.visible) }
 
     @objc private func tick(_ link: CADisplayLink) {
@@ -724,6 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add("Pile Up at the Bottom", #selector(toggleGround), on: Settings.ground)
         }
         add("Wind", #selector(toggleWind), on: Settings.wind)
+        add("Snow over Full-Screen Apps", #selector(toggleFullScreen), on: Settings.fullScreen)
         add("Clear Snow", #selector(clear))
         menu.addItem(.separator())
         add("Quit Snow", #selector(quit))
@@ -734,6 +753,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func setDepth(_ sender: NSMenuItem) { Settings.depth = sender.tag }
     @objc private func toggleWind() { Settings.wind.toggle() }
     @objc private func togglePile() { Settings.pile.toggle(); clear() }
+    @objc private func toggleFullScreen() {
+        Settings.fullScreen.toggle()
+        overlays.forEach { $0.updateSpaces() }
+    }
     @objc private func toggleGround() {
         Settings.ground.toggle()
         if !Settings.ground { overlays.forEach { $0.field.clearGround() } }

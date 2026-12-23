@@ -1,24 +1,29 @@
-// Snow for macOS: falling snow that piles up on your windows.
-// A homage to "Snow 1.0" by Marcin Smereka.
+// Snow for macOS: powdery snow that settles on whatever is on your screen.
+// A homage to "Snow 1.0" by Marcin Smereka, following how the original behaves.
 import AppKit
+import Metal
 import QuartzCore
-
-let columnWidth: CGFloat = 4
-let maxWindowPile: CGFloat = 22
-let maxGroundPile: CGFloat = 32
+import ScreenCaptureKit
 
 // MARK: - Settings
 
 enum Settings {
     static let amounts: [(name: String, flakes: Int)] =
-        [("Light", 120), ("Medium", 260), ("Heavy", 550), ("Blizzard", 1000)]
+        [("Light", 250), ("Medium", 500), ("Heavy", 1000), ("Blizzard", 2000)]
+    /// How far snow may grow from the edge it settled on, in points.
+    static let depths: [(name: String, points: Int)] =
+        [("Dusting", 25), ("Deep", 100), ("Bury Everything", 100_000)]
 
     static func register() {
-        UserDefaults.standard.register(defaults: ["flakes": 260, "wind": true, "pile": true])
+        UserDefaults.standard.register(defaults: ["flakeCount": 500, "depth": 100, "wind": true, "pile": true, "ground": true])
     }
     static var flakes: Int {
-        get { UserDefaults.standard.integer(forKey: "flakes") }
-        set { UserDefaults.standard.set(newValue, forKey: "flakes") }
+        get { UserDefaults.standard.integer(forKey: "flakeCount") }
+        set { UserDefaults.standard.set(newValue, forKey: "flakeCount") }
+    }
+    static var depth: Int {
+        get { UserDefaults.standard.integer(forKey: "depth") }
+        set { UserDefaults.standard.set(newValue, forKey: "depth") }
     }
     static var wind: Bool {
         get { UserDefaults.standard.bool(forKey: "wind") }
@@ -28,138 +33,326 @@ enum Settings {
         get { UserDefaults.standard.bool(forKey: "pile") }
         set { UserDefaults.standard.set(newValue, forKey: "pile") }
     }
+    static var ground: Bool {
+        get { UserDefaults.standard.bool(forKey: "ground") }
+        set { UserDefaults.standard.set(newValue, forKey: "ground") }
+    }
 }
 
-// MARK: - Artwork
+// MARK: - Simulation
 
-/// Flakes get a faint blue rim so they stay visible over white windows.
-func flakeImage(crystal: Bool) -> CGImage {
-    let s = 48
-    let ctx = CGContext(data: nil, width: s, height: s, bitsPerComponent: 8, bytesPerRow: 0,
-                        space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-    let rim = CGColor(srgbRed: 0.35, green: 0.5, blue: 0.75, alpha: 0.7)
-    ctx.setShadow(offset: .zero, blur: 5, color: rim)
-    ctx.translateBy(x: CGFloat(s) / 2, y: CGFloat(s) / 2)
-    if crystal {
-        ctx.setStrokeColor(.white)
-        ctx.setLineWidth(3.5)
-        ctx.setLineCap(.round)
-        for _ in 0..<6 {
-            ctx.move(to: .zero); ctx.addLine(to: CGPoint(x: 0, y: 19))
-            ctx.move(to: CGPoint(x: 0, y: 11)); ctx.addLine(to: CGPoint(x: 5, y: 16))
-            ctx.move(to: CGPoint(x: 0, y: 11)); ctx.addLine(to: CGPoint(x: -5, y: 16))
-            ctx.rotate(by: .pi / 3)
-        }
-        ctx.strokePath()
-    } else {
-        ctx.setFillColor(.white)
-        ctx.fillEllipse(in: CGRect(x: -16, y: -16, width: 32, height: 32))
-    }
-    return ctx.makeImage()!
+/// Flakes fall 2 to 4 points per tick, so this sets how fast it snows.
+let ticksPerSecond = 25.0
+
+struct Flake {
+    var x, y, speed: Int
+    var under: UInt32            // the colour it is covering
+    var loose = false            // shaken off something; falls to the bottom and isn't replaced
+    var dx = 0, dy = 0           // its last move, for drawing it between ticks
 }
 
-// MARK: - Snow piles
+/// The snow on one display, on a grid of one cell per point. y grows downwards.
+///
+/// A flake sticks where brightness jumps between one step and the next, which finds the
+/// edges of icons, text and windows alike. It also sticks to snow, so clumps grow.
+final class Snowfield {
+    static let powder: UInt32 = 0xDBDBFF     // settled snow
+    static let white: UInt32 = 0xFFFFFF      // packed snow, and flakes in the air
+    private static let none = SIMD2<Int32>(-1, -1)
 
-/// A height map of settled snow along a horizontal edge.
-final class Pile {
-    var frame: CGRect            // y grows downwards; snow sits on frame.minY
-    var heights: [CGFloat]
-    var visible: [Bool]
-    let maxHeight: CGFloat
-    private let seed = CGFloat.random(in: 0...100)
-    let layer = CAShapeLayer()
-    var dirty = true
-    var onScreen = true
+    let width, height, menuBar: Int
+    /// 0: bare, 1: powder, 2: packed. Whole memory pages, so the GPU can read it in place.
+    let snow: UnsafeMutablePointer<UInt8>
+    let snowBytes: Int
+    private let screen: UnsafeMutablePointer<UInt32>      // what is on the display, without snow
+    private let settled: UnsafeMutablePointer<UInt32>     // same, but ignoring slight changes
+    private let changed: UnsafeMutablePointer<Bool>
+    /// The two cells whose contrast each bit of snow ultimately rests on. Negative on the ground.
+    private let support: UnsafeMutablePointer<SIMD2<Int32>>
+    private(set) var flakes: [Flake] = []
 
-    init(frame: CGRect, maxHeight: CGFloat) {
-        self.frame = frame
-        self.maxHeight = maxHeight
-        let n = Pile.columns(frame.width)
-        heights = Array(repeating: 0, count: n)
-        visible = Array(repeating: true, count: n)
-        layer.fillColor = CGColor(srgbRed: 0.98, green: 0.99, blue: 1, alpha: 1)
-        layer.strokeColor = CGColor(srgbRed: 0.6, green: 0.7, blue: 0.86, alpha: 0.8)
-        layer.lineWidth = 0.75
-    }
+    private var ticks = 0
+    private var wind = 0
+    private var contrast = 100               // how big a brightness jump catches a flake
+    private var stuck = 0, falling = 0
+    private var hasScreen = false
+    private var started = false
+    private let dunePhase = Double.random(in: 0...100)
 
-    static func columns(_ width: CGFloat) -> Int { max(1, Int(width / columnWidth)) }
-
-    func column(at x: CGFloat) -> Int? {
-        let i = Int(((x - frame.minX) / columnWidth).rounded(.down))
-        return heights.indices.contains(i) ? i : nil
-    }
-
-    func resize(to width: CGFloat) {
-        let n = Pile.columns(width)
-        guard n != heights.count else { return }
-        if n < heights.count {
-            heights.removeLast(heights.count - n)
-        } else {
-            heights += Array(repeating: 0, count: n - heights.count)
+    init(width: Int, height: Int, menuBar: Int) {
+        self.width = width
+        self.height = height
+        self.menuBar = menuBar
+        func grid<T>(_ value: T) -> UnsafeMutablePointer<T> {
+            let p = UnsafeMutablePointer<T>.allocate(capacity: width * height)
+            p.initialize(repeating: value, count: width * height)
+            return p
         }
-        visible = Array(repeating: true, count: n)
-        dirty = true
+        let page = Int(getpagesize())
+        snowBytes = (width * height + page - 1) / page * page
+        snow = UnsafeMutableRawPointer.allocate(byteCount: snowBytes, alignment: page)
+            .initializeMemory(as: UInt8.self, repeating: 0, count: snowBytes)
+        screen = grid(0)
+        settled = grid(0)
+        changed = grid(false)
+        support = grid(Snowfield.none)
     }
 
-    func deposit(at i: Int, amount: CGFloat) {
-        for (offset, share) in [(-2, 0.25), (-1, 0.7), (0, 1.0), (1, 0.7), (2, 0.25)] {
-            let j = i + offset
-            guard heights.indices.contains(j) else { continue }
-            // Taper towards the edges so drifts look rounded.
-            let edge = CGFloat(min(j, heights.count - 1 - j)) + 1
-            // Uneven limits and slowing growth keep a full pile from turning into a flat slab.
-            let c = CGFloat(j)
-            let drift = 0.72 + 0.16 * sin(c * 0.071 + seed) + 0.12 * sin(c * 0.193 + seed * 2.3)
-            let limit = min(maxHeight * drift, 2 + edge * 1.4)
-            heights[j] += amount * share * max(0, 1 - heights[j] / limit)
+    deinit {
+        UnsafeMutableRawPointer(snow).deallocate(); screen.deallocate(); settled.deallocate()
+        changed.deallocate(); support.deallocate()
+    }
+
+    func clear() {
+        snow.update(repeating: 0, count: width * height)
+        flakes.removeAll { $0.loose }
+        refreshFlakes()
+    }
+
+    /// Removes only the snow lying on the bottom of the screen.
+    func clearGround() {
+        for i in 0..<(width * height) where snow[i] != 0 && support[i].x < 0 { snow[i] = 0 }
+        refreshFlakes()
+    }
+
+    /// Call when what's under the flakes changes, or they'd mistake the difference for an edge.
+    private func refreshFlakes() {
+        for i in flakes.indices { flakes[i].under = color(flakes[i].x, flakes[i].y) }
+    }
+
+    private static func brightness(_ c: UInt32) -> Int {
+        Int(c >> 16 & 255) + Int(c >> 8 & 255) + Int(c & 255)
+    }
+
+    private func color(_ x: Int, _ y: Int) -> UInt32 {
+        guard y >= 0, y < height else { return 0 }
+        let i = y * width + x
+        switch snow[i] {
+        case 0: return screen[i] & 0xFFFFFF
+        case 1: return Snowfield.powder
+        default: return Snowfield.white
         }
-        // Snow slides off steep slopes.
-        for j in max(1, i - 6)..<max(1, min(heights.count, i + 7)) {
-            let diff = heights[j] - heights[j - 1]
-            if abs(diff) > 3 {
-                heights[j] -= diff * 0.25
-                heights[j - 1] += diff * 0.25
+    }
+
+    // MARK: Screen contents
+
+    /// Takes a new picture of the display. Snow falls off anything that moved or changed.
+    func update(screen new: UnsafePointer<UInt32>) {
+        var anyChanged = false
+        // Usually little has changed, so compare blocks before looking at single cells.
+        let count = width * height, block = 64
+        for start in stride(from: 0, to: count, by: block) {
+            let size = min(block, count - start)
+            if memcmp(new + start, screen + start, size * 4) == 0 { continue }
+            for i in start..<(start + size) where new[i] != screen[i] {
+                let c = new[i], s = settled[i]
+                screen[i] = c
+                let difference = abs(Int(c >> 16 & 255) - Int(s >> 16 & 255))
+                    + abs(Int(c >> 8 & 255) - Int(s >> 8 & 255)) + abs(Int(c & 255) - Int(s & 255))
+                if difference > 60 {
+                    settled[i] = c
+                    changed[i] = true
+                    anyChanged = true
+                }
             }
         }
-        dirty = true
+        defer { hasScreen = true }
+        guard anyChanged else { return }
+        if hasScreen { dropUnsupported() }
+        changed.update(repeating: false, count: width * height)
+        refreshFlakes()
     }
 
-    func redraw() {
-        guard dirty else { return }
-        dirty = false
-        let path = CGMutablePath()
+    private func dropUnsupported() {
+        var room = 600 - flakes.lazy.filter(\.loose).count
+        let words = UnsafeRawPointer(snow)
+        for start in stride(from: 0, to: width * height, by: 8) {
+            // Most of the screen is bare; skip it eight cells at a time.
+            if words.load(fromByteOffset: start, as: UInt64.self) == 0 { continue }
+            for i in start..<min(start + 8, width * height) where snow[i] != 0 {
+                let s = support[i]
+                guard s.x >= 0, changed[i] || changed[Int(s.x)] || changed[Int(s.y)] else { continue }
+                snow[i] = 0
+                if room > 0, Int.random(in: 0..<12) == 0 {
+                    room -= 1
+                    flakes.append(Flake(x: i % width, y: i / width, speed: .random(in: 2...4), under: 0, loose: true))
+                }
+            }
+        }
+    }
+
+    // MARK: Settling
+
+    private func put(_ x: Int, _ y: Int, _ s: SIMD2<Int32>) {
+        guard x >= 0, x < width, y > menuBar, y < height else { return }
+        let i = y * width + x
+        snow[i] = 1
+        support[i] = s
+    }
+
+    /// Uneven depth along the bottom, so it drifts rather than fills like a tank.
+    private func groundLimit(_ x: Int, _ depth: Int) -> Int {
+        let x = Double(x)
+        let dune = 0.7 + 0.2 * sin(x * 0.006 + dunePhase) + 0.1 * sin(x * 0.017 + dunePhase * 2.3)
+        return Int(Double(depth) * dune)
+    }
+
+    private func hasRoom(_ x: Int, _ y: Int, _ s: SIMD2<Int32>, _ depth: Int) -> Bool {
+        if s.x < 0 { return height - y <= groundLimit(x, depth) }
+        let dx = x - Int(s.x) % width, dy = y - Int(s.x) / width
+        return dx * dx + dy * dy <= depth * depth
+    }
+
+    private func columnTop(_ x: Int) -> Int {
+        var y = height - 1
+        while y > menuBar, snow[y * width + x] != 0 { y -= 1 }
+        return y
+    }
+
+    /// Lands a flake on the bottom of the screen. Clumps would look like little towers on
+    /// such a long flat edge, so its snow fills the lowest spots close by instead.
+    private func reachGround(_ x: Int, _ depth: Int) {
+        // Where drifts will be shallow, they also grow more slowly.
+        guard Int.random(in: 0..<100) < groundLimit(x, 100) else { return }
+        for _ in 0..<3 {
+            var bestX = x, bestY = -1
+            for nx in max(0, x - 4)...min(width - 1, x + 4) {
+                let y = columnTop(nx)
+                if y > bestY || (y == bestY && Bool.random()) { bestX = nx; bestY = y }
+            }
+            guard height - bestY <= groundLimit(bestX, depth) else { return }
+            put(bestX, bestY, Snowfield.none)
+            // Buried snow gets packed.
+            let below = (bestY + 1) * width + bestX
+            if bestY + 1 < height, snow[below] == 1, Bool.random() { snow[below] = 2 }
+        }
+    }
+
+    // MARK: Step
+
+    private func respawn(_ f: inout Flake) {
+        f.x = .random(in: 0..<width)
+        f.y = -.random(in: 0..<50)
+        f.speed = .random(in: 2...4)
+        f.under = 0
+        f.dx = 0
+        f.dy = 0
+    }
+
+    /// One tick. The amount is for a laptop-sized
+    /// screen, and scales so that bigger ones snow just as thickly.
+    func step(amount: Int, depth: Int, windy: Bool, piling: Bool, ground: Bool) {
+        let amount = max(1, amount * width * height / 1_500_000)
+        let regular = flakes.lazy.filter { !$0.loose }.count
+        if regular < amount {
+            for _ in regular..<amount {
+                var f = Flake(x: 0, y: 0, speed: 2, under: 0)
+                respawn(&f)
+                // Start staggered, so the first snow doesn't arrive as a sheet.
+                f.y = -.random(in: 0..<(started ? 300 : height))
+                flakes.append(f)
+            }
+        } else if regular > amount {
+            var surplus = regular - amount
+            flakes.removeAll { f in
+                guard surplus > 0, !f.loose else { return false }
+                surplus -= 1
+                return true
+            }
+        }
+        started = true
+
+        ticks += 1
+        if ticks % 16 == 0 {
+            wind += .random(in: -1...1)
+            if wind > 3 { wind = 2 }
+            if wind < -3 { wind = -2 }
+        }
+        let drift = windy ? wind : 0
+
         var i = 0
-        while i < heights.count {
-            guard visible[i], heights[i] > 0.3 else { i += 1; continue }
-            let start = i
-            while i < heights.count, visible[i], heights[i] > 0.3 { i += 1 }
-            // One smooth mound for each uninterrupted run of snow.
-            func x(_ c: Int) -> CGFloat { (CGFloat(c) + 0.5) * columnWidth }
-            path.move(to: CGPoint(x: CGFloat(start) * columnWidth, y: 0))
-            var previous = CGPoint(x: x(start), y: -heights[start])
-            path.addLine(to: previous)
-            for c in (start + 1)..<max(start + 1, i) {
-                let p = CGPoint(x: x(c), y: -heights[c])
-                path.addQuadCurve(to: CGPoint(x: (previous.x + p.x) / 2, y: (previous.y + p.y) / 2),
-                                  control: previous)
-                previous = p
+        while i < flakes.count {
+            if advance(&flakes[i], drift: drift, depth: depth, piling: piling, ground: ground) {
+                i += 1
+            } else {
+                flakes.swapAt(i, flakes.count - 1)
+                flakes.removeLast()
             }
-            path.addLine(to: previous)
-            path.addLine(to: CGPoint(x: CGFloat(i) * columnWidth, y: 0))
-            path.closeSubpath()
         }
-        layer.path = path
+
+        // Keep the share of flakes that stick within bounds, whatever is on the screen:
+        // when too many do, only stronger edges catch them, and eventually not even snow.
+        if stuck > 10_000 || falling > 10_000 { stuck >>= 4; falling >>= 4 }
+        if falling >> 5 < stuck, contrast < 750 { contrast += 50 }
+        if falling >> 7 > stuck, contrast > 60 { contrast -= 20 }
+    }
+
+    /// Returns false once a loose flake is gone.
+    private func advance(_ f: inout Flake, drift: Int, depth: Int, piling: Bool, ground: Bool) -> Bool {
+        let oldX = f.x, oldY = f.y, old = f.under
+        f.dx = .random(in: -1...1) + drift
+        f.dy = f.speed
+        f.x += f.dx
+        f.y += f.dy
+        if f.x < 0 { f.x += width } else if f.x >= width { f.x -= width }
+
+        let hitsDrift = (max(0, oldY + 1)..<max(0, oldY + 1, min(height, f.y + 1))).contains {
+            snow[$0 * width + f.x] != 0 && support[$0 * width + f.x].x < 0
+        }
+        if f.y >= height || hitsDrift {
+            if piling, ground { reachGround(f.x, depth) }
+            if f.loose { return false }
+            respawn(&f)
+            return true
+        }
+        let now = color(f.x, f.y)
+        f.under = now
+        if f.loose { return true }
+        // Snow stays off the menu bar and its lower edge.
+        guard piling, hasScreen, oldY > menuBar else { return true }
+
+        let above = color(f.x, f.y - 1)
+        let powder = Snowfield.powder, white = Snowfield.white
+        let before = Snowfield.brightness(old)
+        let jump = abs(Snowfield.brightness(now) - before) > contrast && now != white
+        let jumpAbove = abs(Snowfield.brightness(above) - before) > contrast && above != white
+        let onSnow = (now == powder || above == powder) && contrast < 700
+
+        if jump || jumpAbove || onSnow, old != white, Int.random(in: 0..<3) != 0 {
+            guard f.speed == 4 || now != powder || above != powder else {
+                falling += 1         // sinks further into the powder
+                return true
+            }
+            let here = f.y * width + f.x, over = here - width, from = oldY * width + oldX
+            let s: SIMD2<Int32>
+            if snow[here] != 0 { s = support[here] }
+            else if snow[over] != 0 { s = support[over] }
+            else if snow[from] != 0 { s = support[from] }
+            else { s = SIMD2(Int32(jump ? here : over), Int32(from)) }
+
+            if hasRoom(f.x, f.y, s, depth) {
+                put(f.x, f.y - 1, s)
+                put(f.x - 1, f.y, s)
+                put(f.x + 1, f.y, s)
+                stuck += 1
+            }
+            respawn(&f)
+            return true
+        }
+        falling += 1
+        // A flake passing through powder packs it.
+        if snow[f.y * width + f.x] == 1 {
+            snow[f.y * width + f.x] = 2
+        }
+        return true
     }
 }
 
-// MARK: - Window tracking
-
-struct WindowInfo { let id: CGWindowID; let frame: CGRect }
+// MARK: - Seeing the screen
 
 /// Ordinary windows, front to back, in global top-left coordinates.
-/// Reads only positions, so no Screen Recording permission is needed.
-func visibleWindows() -> [WindowInfo] {
+/// Reads only positions, so it works without the Screen Recording permission.
+func visibleWindows() -> [CGRect] {
     let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
     let me = Int(getpid())
@@ -167,241 +360,246 @@ func visibleWindows() -> [WindowInfo] {
         guard w[kCGWindowLayer as String] as? Int == 0,
               w[kCGWindowOwnerPID as String] as? Int != me,
               (w[kCGWindowAlpha as String] as? Double ?? 1) > 0.1,
-              let id = w[kCGWindowNumber as String] as? Int,
               let dict = w[kCGWindowBounds as String] as? NSDictionary,
               let r = CGRect(dictionaryRepresentation: dict),
               r.width >= 80, r.height >= 50 else { return nil }
-        return WindowInfo(id: CGWindowID(id), frame: r)
+        return r
     }
 }
 
-func windowExists(_ id: CGWindowID) -> Bool {
-    let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]]
-    return !(list ?? []).isEmpty
+/// A stand-in for a picture of the screen: plain outlined boxes where the windows are.
+func windowOutlines(_ windows: [CGRect], width: Int, height: Int, origin: CGPoint) -> [UInt32] {
+    var pixels = [UInt32](repeating: 0x303A48, count: width * height)
+    func fill(_ r: CGRect, _ color: UInt32) {
+        let x0 = max(0, Int(r.minX)), x1 = min(width, Int(r.maxX))
+        guard x0 < x1 else { return }
+        for y in max(0, Int(r.minY))..<max(0, Int(r.minY), min(height, Int(r.maxY))) {
+            for x in x0..<x1 { pixels[y * width + x] = color }
+        }
+    }
+    for window in windows.reversed() {
+        let r = window.offsetBy(dx: -origin.x, dy: -origin.y)
+        fill(r, 0x303A48)
+        fill(r.insetBy(dx: 1, dy: 1), 0xC4C8CC)
+    }
+    return pixels
 }
 
-// MARK: - Simulation
+/// Streams small pictures of one display with the snow left out. Frames only arrive
+/// when something changes; each one replaces the last in memory and goes nowhere else.
+final class ScreenWatcher: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let display: CGDirectDisplayID
+    private let width, height: Int
+    private let onFrame: ([UInt32]) -> Void
+    private let queue = DispatchQueue(label: "snow.screen")
+    private var stream: SCStream?
+    private var stopped = false
+    private(set) var running = false         // main thread only
 
-struct Flake {
-    var x, y, size, speed, phase, sway, spin: CGFloat
-    var loose = false                // shaken off a window; not replaced when it lands
-    var ignores: CGWindowID = 0      // the window it was shaken off
-    let layer: CALayer
+    init(display: CGDirectDisplayID, width: Int, height: Int, onFrame: @escaping ([UInt32]) -> Void) {
+        self.display = display
+        self.width = width
+        self.height = height
+        self.onFrame = onFrame
+        super.init()
+        start()
+    }
+
+    private func start() {
+        guard !stopped, CGPreflightScreenCaptureAccess() else { return }
+        Task { @MainActor in
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                // Without excluding ourselves, snow would settle on pictures of snow.
+                guard let target = content.displays.first(where: { $0.displayID == display }),
+                      let me = content.applications.first(where: { $0.processID == getpid() })
+                else { return retry() }
+                let config = SCStreamConfiguration()
+                config.width = width
+                config.height = height
+                config.pixelFormat = kCVPixelFormatType_32BGRA
+                config.colorSpaceName = CGColorSpace.sRGB
+                config.showsCursor = false
+                config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+                let filter = SCContentFilter(display: target, excludingApplications: [me], exceptingWindows: [])
+                let stream = SCStream(filter: filter, configuration: config, delegate: self)
+                try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+                try await stream.startCapture()
+                if stopped { return try await stream.stopCapture() }
+                self.stream = stream
+            } catch {
+                NSLog("Snow: can't watch the screen: %@", "\(error)")
+                retry()
+            }
+        }
+    }
+
+    private func retry() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.start() }
+    }
+
+    func stop() {
+        stopped = true
+        running = false
+        stream?.stopCapture { _ in }
+        stream = nil
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        let byUser = (error as? SCStreamError)?.code == .userStopped
+        DispatchQueue.main.async {
+            self.running = false
+            self.stream = nil
+            if !byUser { self.retry() }
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen,
+              let info = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]],
+              let status = info.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
+              let image = CMSampleBufferGetImageBuffer(buffer) else { return }
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(image),
+              CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height else { return }
+        let stride = CVPixelBufferGetBytesPerRow(image)
+        let (width, height) = (width, height)
+        let pixels = [UInt32](unsafeUninitializedCapacity: width * height) { out, count in
+            for y in 0..<height {
+                memcpy(out.baseAddress! + y * width, base + y * stride, width * 4)
+            }
+            count = width * height
+        }
+        DispatchQueue.main.async {
+            guard !self.stopped else { return }
+            self.running = true
+            self.onFrame(pixels)
+        }
+    }
 }
 
-final class Scene {
-    let size: CGSize
-    let origin: CGPoint              // screen's top-left in global coordinates
-    let menuBarHeight: CGFloat
-    let root = CALayer()
-    private let pileLayer = CALayer()
-    private let flakeLayer = CALayer()
-    private let images = [flakeImage(crystal: false), flakeImage(crystal: true)]
+// MARK: - Drawing
+
+final class Renderer {
+    private static let source = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Out { float4 position [[position]]; };
+    static float4 place(float2 p, float2 size) {
+        return float4(p.x / size.x * 2 - 1, 1 - p.y / size.y * 2, 0, 1);
+    }
+    vertex Out cover(uint v [[vertex_id]]) {
+        return { float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0, 1) };
+    }
+    fragment float4 settled(Out in [[stage_in]], const device uchar *snow [[buffer(0)]],
+                            constant float2 &grid [[buffer(1)]]) {
+        uint2 p = uint2(in.position.xy / grid.y);
+        uint s = snow[p.y * uint(grid.x) + p.x];
+        if (s == 0) discard_fragment();
+        return s == 1 ? float4(0.86, 0.86, 1, 1) : float4(1);
+    }
+    vertex Out flake(uint v [[vertex_id]], uint i [[instance_id]],
+                     constant float4 *flakes [[buffer(0)]], constant float2 &size [[buffer(1)]]) {
+        return { place(flakes[i].xy + float2(v & 1, v >> 1) * flakes[i].z, size) };
+    }
+    fragment float4 falling() { return float4(1); }
+    """
+
+    let layer = CAMetalLayer()
+    private let device: MTLDevice
+    private let commands: MTLCommandQueue
+    private let field: Snowfield
+    private let snow: MTLBuffer
+    private let settled, falling: MTLRenderPipelineState
     private let scale: CGFloat
-    private var flakes: [Flake] = []
-    private(set) var piles: [CGWindowID: Pile] = [:]
-    private let ground: Pile
-    private var time: CGFloat = 0
-    private var nextPoll: CGFloat = 0
-    private var nextCleanup: CGFloat = 0
-    private var lastMovement: CGFloat = -10
 
-    init(size: CGSize, origin: CGPoint, menuBarHeight: CGFloat, scale: CGFloat) {
-        self.size = size
-        self.origin = origin
-        self.menuBarHeight = menuBarHeight
+    init?(field: Snowfield, scale: CGFloat) {
+        guard let device = MTLCreateSystemDefaultDevice(), let commands = device.makeCommandQueue() else { return nil }
+        self.device = device
+        self.commands = commands
         self.scale = scale
-        root.isGeometryFlipped = true
-        root.frame = CGRect(origin: .zero, size: size)
-        root.masksToBounds = true
-        root.addSublayer(pileLayer)
-        root.addSublayer(flakeLayer)
-        ground = Pile(frame: CGRect(x: 0, y: size.height, width: size.width + columnWidth, height: 1),
-                      maxHeight: maxGroundPile)
-        add(ground)
+        self.field = field
+        // The buffer keeps the field alive for as long as the GPU may read it.
+        guard let snow = device.makeBuffer(bytesNoCopy: field.snow, length: field.snowBytes, options: .storageModeShared,
+                                           deallocator: { _, _ in withExtendedLifetime(field) {} }) else { return nil }
+        self.snow = snow
+        do {
+            let library = try device.makeLibrary(source: Renderer.source, options: nil)
+            func pipeline(_ vertex: String, _ fragment: String) throws -> MTLRenderPipelineState {
+                let d = MTLRenderPipelineDescriptor()
+                d.vertexFunction = library.makeFunction(name: vertex)
+                d.fragmentFunction = library.makeFunction(name: fragment)
+                d.colorAttachments[0].pixelFormat = .bgra8Unorm
+                return try device.makeRenderPipelineState(descriptor: d)
+            }
+            settled = try pipeline("cover", "settled")
+            falling = try pipeline("flake", "falling")
+        } catch {
+            NSLog("Snow: %@", "\(error)")
+            return nil
+        }
+        layer.device = device
+        layer.pixelFormat = .bgra8Unorm
+        layer.isOpaque = false
+        layer.contentsScale = scale
+        layer.frame = CGRect(x: 0, y: 0, width: field.width, height: field.height)
+        layer.drawableSize = CGSize(width: CGFloat(field.width) * scale, height: CGFloat(field.height) * scale)
     }
 
-    private func add(_ pile: Pile) {
-        pile.layer.contentsScale = scale
-        pile.layer.position = pile.frame.origin
-        pileLayer.addSublayer(pile.layer)
-    }
+    /// `progress` is how far along the current tick is, from 0 to 1.
+    func draw(progress: Double) {
+        guard let drawable = layer.nextDrawable(), let buffer = commands.makeCommandBuffer() else { return }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        var grid = SIMD2<Float>(Float(field.width), Float(scale))
+        encoder.setRenderPipelineState(settled)
+        encoder.setFragmentBuffer(snow, offset: 0, index: 0)
+        encoder.setFragmentBytes(&grid, length: 8, index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
-    func clearSnow() {
-        for pile in Array(piles.values) + [ground] {
-            pile.heights = pile.heights.map { _ in 0 }
-            pile.dirty = true
+        // Faster flakes look closer, so draw them a little bigger.
+        let behind = Float(1 - progress)
+        let flakes = field.flakes.map {
+            SIMD4<Float>(Float($0.x) - Float($0.dx) * behind, Float($0.y) - Float($0.dy) * behind,
+                         Float($0.speed) / 2, 0)
         }
-    }
-
-    // MARK: Flakes
-
-    private func spawn(x: CGFloat, y: CGFloat, size: CGFloat, loose: Bool = false, ignores: CGWindowID = 0) {
-        let layer = CALayer()
-        layer.contents = images[size > 9 ? 1 : 0]
-        layer.bounds = CGRect(x: 0, y: 0, width: size, height: size)
-        layer.opacity = Float(min(1, 0.55 + size / 20))
-        layer.position = CGPoint(x: x, y: y)
-        flakeLayer.addSublayer(layer)
-        flakes.append(Flake(x: x, y: y, size: size,
-                            speed: (loose ? 110 : 28) + size * 5 + .random(in: 0...20),
-                            phase: .random(in: 0...(2 * .pi)), sway: .random(in: 6...22),
-                            spin: .random(in: -1.2...1.2), loose: loose, ignores: ignores, layer: layer))
-    }
-
-    private func randomSize() -> CGFloat { 4 + 10 * pow(.random(in: 0...1), 2.2) }
-
-    private func shake(_ pile: Pile, id: CGWindowID, fraction: CGFloat) {
-        for i in pile.heights.indices where pile.heights[i] > 0.3 {
-            let lost = pile.heights[i] * fraction
-            pile.heights[i] -= lost
-            if pile.visible[i], flakes.count < Settings.flakes + 500, .random(in: 0...1) < lost / 5 {
-                spawn(x: pile.frame.minX + CGFloat(i) * columnWidth,
-                      y: pile.frame.minY - .random(in: 0...max(1, lost)),
-                      size: .random(in: 4...8), loose: true, ignores: id)
-            }
+        if !flakes.isEmpty, let data = device.makeBuffer(bytes: flakes, length: flakes.count * 16) {
+            var size = SIMD2<Float>(Float(field.width), Float(field.height))
+            encoder.setRenderPipelineState(falling)
+            encoder.setVertexBuffer(data, offset: 0, index: 0)
+            encoder.setVertexBytes(&size, length: 8, index: 1)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: flakes.count)
         }
-        pile.dirty = true
-    }
-
-    // MARK: Windows
-
-    private func updateWindows() {
-        let windows = Settings.pile
-            ? visibleWindows().map { WindowInfo(id: $0.id, frame: $0.frame.offsetBy(dx: -origin.x, dy: -origin.y)) }
-            : []
-        var seen = Set<CGWindowID>()
-        for (z, window) in windows.enumerated() {
-            seen.insert(window.id)
-            let frame = window.frame
-            let pile: Pile
-            if let existing = piles[window.id] {
-                pile = existing
-                let moved = hypot(frame.minX - pile.frame.minX, frame.minY - pile.frame.minY)
-                if frame != pile.frame { lastMovement = time }
-                // Moving a window shakes some of its snow loose.
-                if moved > 2, pile.onScreen { shake(pile, id: window.id, fraction: min(0.5, moved / 500)) }
-                pile.frame = frame
-                pile.resize(to: frame.width)
-            } else {
-                pile = Pile(frame: frame, maxHeight: maxWindowPile)
-                piles[window.id] = pile
-                add(pile)
-            }
-            pile.onScreen = true
-            pile.layer.isHidden = false
-            pile.layer.position = frame.origin
-
-            // Hide snow wherever a window in front covers this edge,
-            // and keep it off the menu bar.
-            let roomy = frame.minY > menuBarHeight + 6
-            let front = windows[..<z].filter {
-                $0.frame.minY < frame.minY && $0.frame.maxY > frame.minY - 1
-            }
-            for i in pile.visible.indices {
-                let x = frame.minX + (CGFloat(i) + 0.5) * columnWidth
-                let v = roomy && !front.contains { $0.frame.minX <= x && x <= $0.frame.maxX }
-                if v != pile.visible[i] { pile.visible[i] = v; pile.dirty = true }
-            }
-        }
-
-        // Windows on another Space or minimized keep their snow; closed ones drop it.
-        let cleanup = time >= nextCleanup
-        if cleanup { nextCleanup = time + 2 }
-        for (id, pile) in piles where !seen.contains(id) {
-            let justVanished = pile.onScreen
-            pile.onScreen = false
-            pile.layer.isHidden = true
-            if (justVanished || cleanup), !windowExists(id) {
-                if justVanished { shake(pile, id: id, fraction: 1) }
-                pile.layer.removeFromSuperlayer()
-                piles[id] = nil
-            }
-        }
-    }
-
-    private func land(_ f: Flake, from oldY: CGFloat) -> Bool {
-        if Settings.pile {
-            for (id, pile) in piles where pile.onScreen && id != f.ignores {
-                guard oldY <= pile.frame.minY, f.y >= pile.frame.minY - maxWindowPile,
-                      let i = pile.column(at: f.x), pile.visible[i],
-                      f.y >= pile.frame.minY - pile.heights[i] else { continue }
-                pile.deposit(at: i, amount: f.size * 0.16)
-                return true
-            }
-            if let i = ground.column(at: f.x), f.y >= size.height - ground.heights[i] {
-                ground.deposit(at: i, amount: f.size * 0.16)
-                return true
-            }
-        }
-        return f.y > size.height + 10
-    }
-
-    // MARK: Step
-
-    func step(_ dt: CGFloat) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        time += dt
-
-        if time >= nextPoll {
-            updateWindows()
-            // Track closely during a drag, otherwise poll lazily.
-            nextPoll = time + (time - lastMovement < 1 ? 0 : 0.15)
-        }
-
-        let wind: CGFloat = Settings.wind
-            ? 26 * sin(time * 0.11) + 16 * sin(time * 0.37 + 1) : 0
-
-        var regular = 0
-        var i = 0
-        while i < flakes.count {
-            var f = flakes[i]
-            let oldY = f.y
-            f.y += f.speed * dt
-            f.phase += dt * 1.3
-            f.x += (sin(f.phase) * f.sway + wind * (0.5 + f.size / 14)) * dt
-            if f.x < -10 { f.x += size.width + 20 }
-            if f.x > size.width + 10 { f.x -= size.width + 20 }
-
-            let surplus = !f.loose && regular >= Settings.flakes
-            if surplus || land(f, from: oldY) {
-                f.layer.removeFromSuperlayer()
-                flakes.swapAt(i, flakes.count - 1)
-                flakes.removeLast()
-                continue
-            }
-            if !f.loose { regular += 1 }
-            f.layer.position = CGPoint(x: f.x, y: f.y)
-            if f.size > 9 { f.layer.transform = CATransform3DMakeRotation(f.phase * f.spin, 0, 0, 1) }
-            flakes[i] = f
-            i += 1
-        }
-
-        // Top up gradually so the snowfall is even rather than arriving in a sheet.
-        let missing = Settings.flakes - regular
-        if missing > 0 {
-            let expected = CGFloat(Settings.flakes) * dt / 10
-            let count = min(missing, Int(expected + .random(in: 0..<1)))
-            for _ in 0..<count { spawn(x: .random(in: 0...size.width), y: -12, size: randomSize()) }
-        }
-
-        ground.redraw()
-        for pile in piles.values where pile.onScreen { pile.redraw() }
+        encoder.endEncoding()
+        buffer.present(drawable)
+        buffer.commit()
     }
 }
 
 // MARK: - Overlay
 
 final class Overlay: NSObject {
-    let scene: Scene
+    let field: Snowfield
     private let panel: NSPanel
+    private let renderer: Renderer?
+    private let origin: CGPoint              // screen's top-left in global coordinates
+    private var watcher: ScreenWatcher?
     private var link: CADisplayLink?
     private var last: CFTimeInterval = 0
+    private var pending: Double = 0          // ticks owed
+    private var nextPoll: CFTimeInterval = 0
+    private var outlined: [CGRect]?          // the windows last drawn as outlines
 
     init(screen: NSScreen) {
-        scene = makeScene(for: screen)
+        field = makeField(for: screen)
+        origin = topLeft(of: screen)
+        renderer = Renderer(field: field, scale: screen.backingScaleFactor)
         panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: false)
         super.init()
@@ -415,38 +613,64 @@ final class Overlay: NSObject {
         // Without .fullScreenAuxiliary, full-screen apps stay snow-free.
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         let view = NSView(frame: CGRect(origin: .zero, size: screen.frame.size))
-        // AppKit resets isGeometryFlipped on a view's own layer, so the scene
-        // must be a sublayer or the snow falls upwards.
         let host = CALayer()
         view.layer = host
         view.wantsLayer = true
-        host.addSublayer(scene.root)
+        if let renderer { host.addSublayer(renderer.layer) }
         panel.contentView = view
         panel.setFrame(screen.frame, display: true)
         panel.orderFrontRegardless()
+
+        if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
+            watcher = ScreenWatcher(display: id, width: field.width, height: field.height) { [weak self] pixels in
+                guard let self, self.visible else { return }
+                self.outlined = nil
+                self.field.update(screen: pixels)
+            }
+        }
         link = view.displayLink(target: self, selector: #selector(tick))
         link?.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         link?.add(to: .main, forMode: .common)
     }
 
+    /// False behind a full-screen app, whose contents shouldn't disturb the snow.
+    private var visible: Bool { panel.occlusionState.contains(.visible) }
+
     @objc private func tick(_ link: CADisplayLink) {
-        let dt = last == 0 ? 1.0 / 60 : min(0.1, link.timestamp - last)
+        let elapsed = last == 0 ? 0 : link.timestamp - last
         last = link.timestamp
-        scene.step(CGFloat(dt))
+        guard visible else { return }
+        if watcher?.running != true, link.timestamp >= nextPoll {
+            nextPoll = link.timestamp + 0.15
+            let windows = visibleWindows()
+            if windows != outlined {
+                outlined = windows
+                field.update(screen: windowOutlines(windows, width: field.width, height: field.height, origin: origin))
+            }
+        }
+        pending = min(4, pending + elapsed * ticksPerSecond)
+        while pending >= 1 {
+            pending -= 1
+            field.step(amount: Settings.flakes, depth: Settings.depth, windy: Settings.wind,
+                       piling: Settings.pile, ground: Settings.ground)
+        }
+        renderer?.draw(progress: pending)
     }
 
     func close() {
+        watcher?.stop()
         link?.invalidate()
         panel.close()
     }
 }
 
-func makeScene(for screen: NSScreen) -> Scene {
-    let primaryHeight = NSScreen.screens[0].frame.height
-    return Scene(size: screen.frame.size,
-                 origin: CGPoint(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY),
-                 menuBarHeight: screen.frame.maxY - screen.visibleFrame.maxY,
-                 scale: screen.backingScaleFactor)
+func topLeft(of screen: NSScreen) -> CGPoint {
+    CGPoint(x: screen.frame.minX, y: NSScreen.screens[0].frame.height - screen.frame.maxY)
+}
+
+func makeField(for screen: NSScreen) -> Snowfield {
+    Snowfield(width: Int(screen.frame.width), height: Int(screen.frame.height),
+              menuBar: Int(screen.frame.maxY - screen.visibleFrame.maxY))
 }
 
 // MARK: - App
@@ -464,6 +688,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         NotificationCenter.default.addObserver(self, selector: #selector(rebuild),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
         rebuild()
     }
 
@@ -482,13 +707,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(i)
         }
         add("Let It Snow", #selector(toggleSnow), on: snowing)
+        if !CGPreflightScreenCaptureAccess() {
+            add("Let Snow Settle on Icons and Text…", #selector(openPrivacySettings))
+        }
         menu.addItem(.separator())
         for a in Settings.amounts {
             add(a.name, #selector(setAmount), on: a.flakes == Settings.flakes, tag: a.flakes)
         }
         menu.addItem(.separator())
+        add("Pile Up", #selector(togglePile), on: Settings.pile)
+        if Settings.pile {
+            for d in Settings.depths {
+                add(d.name, #selector(setDepth), on: d.points == Settings.depth, tag: d.points)
+                menu.items.last?.indentationLevel = 1
+            }
+            add("Pile Up at the Bottom", #selector(toggleGround), on: Settings.ground)
+        }
         add("Wind", #selector(toggleWind), on: Settings.wind)
-        add("Pile Up on Windows", #selector(togglePile), on: Settings.pile)
         add("Clear Snow", #selector(clear))
         menu.addItem(.separator())
         add("Quit Snow", #selector(quit))
@@ -496,42 +731,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleSnow() { snowing.toggle(); rebuild() }
     @objc private func setAmount(_ sender: NSMenuItem) { Settings.flakes = sender.tag }
+    @objc private func setDepth(_ sender: NSMenuItem) { Settings.depth = sender.tag }
     @objc private func toggleWind() { Settings.wind.toggle() }
     @objc private func togglePile() { Settings.pile.toggle(); clear() }
-    @objc private func clear() { overlays.forEach { $0.scene.clearSnow() } }
+    @objc private func toggleGround() {
+        Settings.ground.toggle()
+        if !Settings.ground { overlays.forEach { $0.field.clearGround() } }
+    }
+    @objc private func clear() { overlays.forEach { $0.field.clear() } }
     @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func openPrivacySettings() {
+        NSWorkspace.shared.open(URL(string:
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+    }
 }
 
-/// `Snow --snapshot out.png [seconds]` simulates offscreen and saves a picture of
-/// only the snow plus window outlines; no screen contents are captured.
-func snapshot(to path: String, seconds: Double) {
-    let scene = makeScene(for: NSScreen.screens[0])
-    for _ in 0..<Int(seconds * 30) { autoreleasepool { scene.step(1.0 / 30) } }
-    let ctx = CGContext(data: nil, width: Int(scene.size.width), height: Int(scene.size.height),
-                        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-    ctx.setFillColor(CGColor(srgbRed: 0.12, green: 0.2, blue: 0.35, alpha: 1))
-    ctx.fill(CGRect(origin: .zero, size: scene.size))
-    for w in visibleWindows().reversed() {
-        let r = w.frame.offsetBy(dx: -scene.origin.x, dy: -scene.origin.y)
-        let flipped = CGRect(x: r.minX, y: scene.size.height - r.maxY, width: r.width, height: r.height)
-        ctx.setFillColor(CGColor(gray: 0.8, alpha: 1)); ctx.fill(flipped)
-        ctx.setStrokeColor(CGColor(gray: 0.3, alpha: 1)); ctx.stroke(flipped)
+// MARK: - Snapshot
+
+/// `Snow --snapshot out.png [seconds] [picture.png]` simulates offscreen and saves the result,
+/// on top of the given picture or else plain window outlines. It never captures the screen.
+func snapshot(to path: String, seconds: Double, picture: String?) {
+    func context(_ width: Int, _ height: Int, _ data: UnsafeMutableRawPointer) -> CGContext {
+        CGContext(data: data, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                  bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
     }
-    // render(in:) ignores the root's own geometry flip, so apply it here.
-    ctx.translateBy(x: 0, y: scene.size.height)
-    ctx.scaleBy(x: 1, y: -1)
-    scene.root.render(in: ctx)
-    let png = NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])!
+    let field: Snowfield
+    var pixels: [UInt32]
+    if let picture {
+        guard let image = NSImage(contentsOfFile: picture)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else { print("can't read \(picture)"); exit(1) }
+        field = Snowfield(width: image.width, height: image.height, menuBar: 0)
+        pixels = [UInt32](repeating: 0, count: image.width * image.height)
+        context(image.width, image.height, &pixels)
+            .draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    } else {
+        let screen = NSScreen.screens[0]
+        field = makeField(for: screen)
+        pixels = windowOutlines(visibleWindows(), width: field.width, height: field.height, origin: topLeft(of: screen))
+    }
+    field.update(screen: pixels)
+    let start = Date()
+    let ticks = Int(seconds * ticksPerSecond)
+    for _ in 0..<ticks {
+        field.step(amount: Settings.flakes, depth: Settings.depth, windy: Settings.wind, piling: true,
+                   ground: Settings.ground)
+    }
+    let cost = Date().timeIntervalSince(start) / Double(max(1, ticks)) * 1000
+    for i in pixels.indices where field.snow[i] != 0 {
+        pixels[i] = field.snow[i] == 1 ? Snowfield.powder : Snowfield.white
+    }
+    for f in field.flakes where f.y >= 0 { pixels[f.y * field.width + f.x] = Snowfield.white }
+    let image = context(field.width, field.height, &pixels).makeImage()!
+    let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!
     do { try png.write(to: URL(fileURLWithPath: path)) } catch { print(error); exit(1) }
-    print("windows tracked: \(scene.piles.count)")
+    print(String(format: "%d ticks, %.3f ms each", ticks, cost))
 }
 
 Settings.register()
 let app = NSApplication.shared
 let args = CommandLine.arguments
 if args.count >= 3, args[1] == "--snapshot" {
-    snapshot(to: args[2], seconds: args.count > 3 ? Double(args[3]) ?? 60 : 60)
+    snapshot(to: args[2], seconds: args.count > 3 ? Double(args[3]) ?? 60 : 60,
+             picture: args.count > 4 ? args[4] : nil)
 } else {
     let delegate = AppDelegate()
     app.delegate = delegate
